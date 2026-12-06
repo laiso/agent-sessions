@@ -1,6 +1,6 @@
 ---
 name: agent-sessions-supervisor
-description: Use agent-sessions to supervise workers in Herdr, tmux, or Orca when asked to monitor progress, interpret a worker’s status, or deliver an authorized follow-up to a pane or bot.
+description: Use agent-sessions to supervise workers in Herdr, Rex, or Orca when asked to monitor progress, interpret a worker’s status, or deliver an authorized follow-up to a pane or bot.
 ---
 
 # Supervise workers with agent-sessions
@@ -18,17 +18,17 @@ Follow the requested monitoring period and scope. For an in-scope stall, carry t
 Run the examples from the agent-sessions checkout. Substitute the source and target from the supervision request. Start with the listed pane ID or bot name and keep it across observations.
 
 ```sh
-./agent-sessions list --source tmux --format json
+./agent-sessions list --source rex --format json
 ```
 
-Choose `herdr`, `tmux`, `orca`, or `all` for the source. Add `--agents-only` to show recognized agents and all Orca bots. Omit that filter when locating an unrecognized worker. The list status is a hint. Read the selected worker before deciding what to do.
+Choose `herdr`, `rex`, `orca`, or `all` for the source. Add `--agents-only` to show recognized agents and all Orca bots. Omit that filter when locating an unrecognized worker. The list status is a hint. Read the selected worker before deciding what to do.
 
 ```sh
-./agent-sessions read --format json --limit 10 tmux:%0
+./agent-sessions read --format json --limit 10 rex:demo/shell
 ./agent-sessions read --format json --limit 1 orca:helper
 ```
 
-Use `herdr:SESSION/PANE` or `herdr:PANE_ID` for Herdr. For tmux, use `tmux:%ID` or `tmux:SESSION:WINDOW.PANE` to keep the pane fixed. A bare tmux session name with the `tmux:` prefix selects its currently active pane. Orca requires `orca:BOT`.
+Use `herdr:SESSION/PANE` or `herdr:PANE_ID` for Herdr. For Rex, use `rex:BLOCK_ID` (the full `block:` UUID) or `rex:SESSION/PANE` to keep the block fixed. A bare Rex session name selects its currently active block. Orca requires `orca:BOT`.
 
 Each JSON record has `source`, `target`, `id`, `type`, `structured`, `from`, `to`, `subject`, `body`, `timestamp`, and `thread_id`. Compare successive reads of the same target:
 
@@ -50,10 +50,10 @@ For an unknown status, empty read or missing target, keep the outcome unresolved
 
 ## Nudge a stalled worker, then observe again
 
-For a stalled worker at a verified agent prompt in a live Herdr or tmux pane, preview one short, task-related follow-up. This example previews a submitted question.
+For a stalled worker at a verified agent prompt in a live Herdr or Rex pane, preview one short, task-related follow-up. This example previews a submitted question.
 
 ```sh
-./agent-sessions send --dry-run tmux:%0 'How is the build going?'
+./agent-sessions send --dry-run rex:demo/shell 'How is the build going?'
 ```
 
 Check the preview’s pane ID against the pane you listed and read, and verify the text and Enter behavior. For an in-scope nudge, remove only `--dry-run` and deliver it once. Default delivery presses Enter. To stage text, include `--no-enter` in both preview and delivery. Staged text remains unsubmitted. At a shell prompt Enter can execute the text as a command. If the expected worker prompt is gone, return the changed state to the human. For a stalled Orca bot, preview a question with `./agent-sessions send --dry-run orca:helper 'How is the build going?'`. Check the bot name, ID and message. Within the requested scope, remove only `--dry-run` to deliver once, then check the reply with `./agent-sessions read orca:helper`. If you run inside an Orca agent session, the message is sent as your session and the bot's reply comes back to you; you cannot message your own chat. From a plain shell, Orca uses one dedicated sender terminal across messages, and replies go to that terminal, so keep it open until you have read them. Orca messages have no Enter action. If you used a dedicated sender from a plain shell, release it after reading the expected replies with `./agent-sessions orca-terminal close`.

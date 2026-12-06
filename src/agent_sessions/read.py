@@ -5,7 +5,7 @@ import subprocess
 import unicodedata
 from datetime import datetime, timezone
 
-from . import orca, tmux
+from . import orca, rex
 from .model import Session, SourceError
 from .render import cell
 from .runner import Runner, output
@@ -75,19 +75,12 @@ def terminal_text(session: Session, limit: int, runner: Runner | None, *, visibl
     if session.source == "herdr":
         argv = ["herdr", "pane", "read", session.pane_id, "--source", "visible" if visible else "recent",
                 "--lines", str(limit), "--format", "text"]
+        raw = output(runner or capture, argv)
     else:
-        expected = tmux.validated_identity(session)
-        dead = int(session.status == "dead")
-        check = f"#{{==:{tmux.DELIVERY_IDENTITY}:#{{pane_dead}},{expected}:{dead}}}"
-        pid = session.pane_id
-        start = "" if visible else f" -S -{limit}"
-        argv = ["tmux", "if-shell", "-F", "-t", pid, check,
-                f"display-message -p capture ; capture-pane -p -J -t {pid}{start}"]
-    raw = output(runner or capture, argv)
-    if session.source == "tmux":
-        marker, newline, raw = raw.partition("\n")
-        if marker != "capture" or not newline:
-            raise SourceError("tmux pane identity changed or capture was not confirmed")
+        # A rex capture holds the scrollback plus screen, or only the alternate
+        # screen while a full-screen program runs; the tail covers both.
+        raw = rex.capture_text(runner or capture, session.pane_id, limit,
+                               getattr(session, "session_id", ""))
     lines = raw.rstrip("\n").split("\n")
     return "\n".join(lines[-limit:])
 

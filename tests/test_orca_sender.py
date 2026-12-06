@@ -100,7 +100,7 @@ class SenderTests(SenderFixture):
         self.assertIn("orca:sample", self.cli("send", "orca:missing", "hi", code=4))
         self.assertFalse(self.state.parent.exists())
         self.assertEqual(self.service.calls, [("list", ["--json"])] * 2)
-        for args in (("--subject", "s", "tmux:test", "hi"), ("--orca-type", "status", "target", "hi"),
+        for args in (("--subject", "s", "rex:test", "hi"), ("--orca-type", "status", "target", "hi"),
                      ("orca:sample", "a\nb"), ("--subject", "a\nb", "orca:sample", "hi")):
             self.cli("send", *args, code=2)
         self.assertEqual(len(self.service.calls), 2)

@@ -51,12 +51,12 @@ ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+0
 
 
 def clean_base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a clean environment stripped of ambient tmux/Orca override vars."""
+    """Return a clean environment stripped of ambient Rex/Orca override vars."""
     env = os.environ.copy()
     for key in (
-        "TMUX",
-        "TMUX_PANE",
-        "TMUX_TMPDIR",
+        "REX_SERVER",
+        "REX_BLOCK",
+        "REX_HOME",
         "AGENT_SESSIONS_ORCA",
         "ORCA_CLI_COMMAND",
     ):
@@ -133,7 +133,7 @@ class FakeEnvironment:
         for d in (self.bin_dir, self.home_dir, self.xdg_dir, self.state_dir):
             d.mkdir(parents=True, exist_ok=True)
         # Provide real python3 (sys.executable, not a mise shim) and basic POSIX tools
-        # needed by the launcher, while excluding herdr/tmux/orca from PATH.
+        # needed by the launcher, while excluding herdr/rex/orca from PATH.
         py_dst = self.bin_dir / "python3"
         if not py_dst.exists():
             os.symlink(sys.executable, py_dst)
@@ -264,100 +264,210 @@ sys.exit(1)
             return []
         return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
-    def install_tmux_stub(
+    def install_rex_stub(
         self,
         *,
-        panes: list[dict[str, Any]] | None = None,
-        list_rc: int = 0,
-        list_stderr: str = "",
+        sessions: list[dict[str, Any]] | None = None,
+        process: dict[str, dict[str, Any]] | None = None,
+        status: dict[str, dict[str, Any]] | None = None,
+        titles: dict[str, str] | None = None,
         captures: dict[str, tuple[int, str, str]] | None = None,
-        capture_identity: str | None = None,
+        echo: list[str] | None = None,
+        ls_rc: int = 0,
+        ls_stderr: str = "",
         send_rc: int = 0,
         send_stderr: str = "",
     ) -> Path:
-        """Install a fake `tmux` CLI supporting list-panes, capture-pane, send-keys."""
-        cfg_path = self.state_dir / "tmux_cfg.json"
-        log_path = self.state_dir / "tmux_calls.jsonl"
+        """Install a fake `rex` CLI speaking the documented Rex JSON protocol.
+
+        Each session spec holds session_id, label, blocks (block entries), an
+        optional focused block ID, clients, and optional explicit windows.
+        `echo` lists blocks that behave like cat: staged text shows once and a
+        submitted line shows twice. Other blocks use the agent composer fixture.
+        """
+        cfg_path = self.state_dir / "rex_cfg.json"
+        log_path = self.state_dir / "rex_calls.jsonl"
+        views = {}
+        listing = []
+        for spec in sessions or []:
+            sid = spec["session_id"]
+            listing.append({"session_id": sid, "label": spec.get("label", sid)})
+            if "windows" in spec:
+                windows = spec["windows"]
+            else:
+                blocks = spec.get("blocks", [])
+                windows = [{
+                    "window_id": "window:" + sid,
+                    "focused_block_id": spec.get("focused", blocks[0]["block_id"] if blocks else None),
+                    "layers": [{"kind": "tiled", "blocks": blocks}],
+                }]
+            views[sid] = {
+                "session_id": sid,
+                "label": spec.get("label", sid),
+                "active_window_id": spec.get("active_window_id", windows[0]["window_id"] if windows else None),
+                "windows": windows,
+                "clients": spec.get("clients", []),
+            }
         cfg = {
-            "panes": panes or [],
-            "list_rc": list_rc,
-            "list_stderr": list_stderr,
+            "sessions": listing,
+            "views": views,
+            "process": process or {},
+            "status": status or {},
+            "titles": titles or {},
             "captures": captures or {},
-            "capture_identity": capture_identity,
+            "echo": echo or [],
+            "ls_rc": ls_rc,
+            "ls_stderr": ls_stderr,
             "send_rc": send_rc,
             "send_stderr": send_stderr,
         }
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         body = f"""
-import json, re, sys
-cfg = json.loads(open({str(cfg_path)!r}, encoding="utf-8").read())
+import codecs, json, sys
+from pathlib import Path
+cfg_path = Path({str(cfg_path)!r})
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 {composer_fixture(cfg_path)}
+blob_path = cfg_path.with_suffix(".blobs")
 argv = sys.argv[1:]
 with open({str(log_path)!r}, "a", encoding="utf-8") as lf:
     lf.write(json.dumps(argv) + "\\n")
 
-if argv and argv[0] == "list-panes":
-    if cfg["list_rc"] != 0:
-        sys.stderr.write(cfg["list_stderr"])
-        sys.exit(cfg["list_rc"])
-    fmt = ""
-    if "-F" in argv:
-        fmt = argv[argv.index("-F") + 1]
-    for p in cfg["panes"]:
-        def repl(m):
-            key = m.group(1)
-            return str(p.get(key, ""))
-        print(re.sub(r"#\\{{([^}}]+)\\}}", repl, fmt))
-    sys.exit(0)
-
-if argv[:2] == ["if-shell", "-F"]:
-    target, condition, command = argv[3:]
-    pane = next(p for p in cfg["panes"] if p["pane_id"] == target)
-    identity = cfg["capture_identity"] or ":".join(str(pane[k]) for k in ("pid", "start_time", "pane_pid"))
-    observed = identity + ":" + str(pane["pane_dead"])
-    if condition != "#{{==:#{{pid}}:#{{start_time}}:#{{pane_pid}}:#{{pane_dead}}," + observed + "}}":
-        sys.exit(0)
-    prefix = "display-message -p capture ; "
-    assert command.startswith(prefix)
-    print("capture")
-    argv = command[len(prefix):].split()
-
-if argv and argv[0] == "capture-pane":
-    target = ""
-    if "-t" in argv:
-        target = argv[argv.index("-t") + 1]
-    entry = cfg["captures"].get(target)
-    if entry is None and "-S" not in argv:
-        print(visible(target))
-        sys.exit(0)
-    if entry is None:
-        sys.stderr.write("can't find pane\\n")
-        sys.exit(1)
-    rc, out, err = entry
-    if out:
-        sys.stdout.write(out)
-    if err:
-        sys.stderr.write(err)
+def fail(message, rc=3):
+    sys.stderr.write("Error: " + message + "\\n")
     sys.exit(rc)
 
-if argv and argv[0] in ("send-keys", "load-buffer", "paste-buffer", "delete-buffer", "set-buffer"):
+def echo_lines(pid):
+    view = screen(pid)
+    lines = view.setdefault("lines", [])
+    return lines
+
+def echo_input(pid, data):
+    view = screen(pid)
+    lines = view.setdefault("lines", [])
+    if data == "\\n":
+        draft = view.get("draft", "")
+        lines.extend([draft, draft])
+        view["draft"] = ""
+    else:
+        view["draft"] = view.get("draft", "") + data
+    state_path.write_text(json.dumps(screens))
+
+def echo_visible(pid):
+    view = screen(pid)
+    lines = list(view.get("lines", []))
+    if view.get("draft"):
+        lines.append(view["draft"])
+    return "\\n".join(lines)
+
+def block_text(pid):
+    entry = cfg["captures"].get(pid)
+    if entry is not None:
+        rc, out, err = entry
+        if rc != 0:
+            if err:
+                sys.stderr.write(err)
+            sys.exit(rc)
+        return out
+    return echo_visible(pid) if pid in cfg["echo"] else visible(pid)
+
+if not argv or argv[0] != "--autostart=false":
+    fail("the fake rex requires --autostart=false", 1)
+argv = argv[1:]
+
+if argv[:1] == ["ls"]:
+    if cfg["ls_rc"] != 0:
+        sys.stderr.write(cfg["ls_stderr"])
+        sys.exit(cfg["ls_rc"])
+    print(json.dumps({{"sessions": cfg["sessions"]}}))
+    sys.exit(0)
+
+if argv[:2] == ["session", "inspect"]:
+    view = cfg["views"].get(argv[2])
+    if view is None:
+        fail(f'session target "{{argv[2]}}" not found')
+    print(json.dumps(view))
+    sys.exit(0)
+
+def resolve_block(argv, pid):
+    if "-s" in argv:
+        sid = argv[argv.index("-s") + 1]
+        views = [cfg["views"][sid]] if sid in cfg["views"] else []
+    else:
+        # Like real rex, omitting -s scopes to the default (first) session only.
+        views = list(cfg["views"].values())[:1]
+    found = any(b.get("block_id") == pid
+                for v in views for w in v["windows"]
+                for layer in w.get("layers", []) for b in layer.get("blocks", []))
+    if not found:
+        fail(f'block target "{{pid}}" not found')
+
+if argv[:2] == ["block", "call"]:
+    idx = argv.index("-b")
+    pid = argv[idx + 1]
+    method = argv[idx + 2]
+    resolve_block(argv, pid)
+    args = json.loads(argv[idx + 3]) if len(argv) > idx + 3 else {{}}
+    if method == "process":
+        if pid not in cfg["process"]:
+            fail(f'block target "{{pid}}" not found')
+        print(json.dumps(cfg["process"][pid]))
+    elif method == "program_status":
+        print(json.dumps(cfg["status"].get(pid, {{"records": []}})))
+    elif method == "title":
+        print(json.dumps({{"title": cfg["titles"].get(pid, "")}}))
+    elif method == "format":
+        full = block_text(pid)
+        raw = full.encode()
+        limit = args.get("max_bytes", 0)
+        if limit and len(raw) > limit:
+            blobs = json.loads(blob_path.read_text()) if blob_path.exists() else {{}}
+            bid = max(map(int, blobs), default=0) + 1
+            blobs[str(bid)] = full
+            blob_path.write_text(json.dumps(blobs))
+            print(json.dumps({{"content": full[:1], "id": bid, "total": len(raw)}}))
+        else:
+            print(json.dumps({{"content": full}}))
+    elif method == "blob_read":
+        blobs = json.loads(blob_path.read_text()) if blob_path.exists() else {{}}
+        full = blobs.get(str(args.get("id", 0)))
+        if full is None:
+            fail("blob not found")
+        raw = full.encode()
+        offset = args.get("offset", 0)
+        size = args.get("max_bytes") or 49152
+        chunk = raw[offset:offset + size]
+        data = codecs.getincrementaldecoder("utf-8")().decode(chunk)
+        print(json.dumps({{"id": args.get("id", 0), "data": data, "total": len(raw),
+                          "eof": offset + len(chunk) >= len(raw)}}))
+    else:
+        fail(f"unknown method {{method}}")
+    sys.exit(0)
+
+if argv[:1] == ["send"] or argv[:1] == ["send-key"]:
     if cfg["send_rc"] != 0:
         sys.stderr.write(cfg["send_stderr"])
         sys.exit(cfg["send_rc"])
-    if argv[0] == "set-buffer" and "-b" in argv:
-        buf_name = argv[argv.index("-b") + 1]
-        data = argv[4]
-        input_text(argv[9], data[:-2] + ";" if data.endswith(chr(92) + ";") else data)
-        print(f"{{buf_name}}-pasted")
+    pid = argv[argv.index("-b") + 1]
+    resolve_block(argv, pid)
+    if argv[0] == "send":
+        assert argv[argv.index("-b") + 2] == "--", "rex send must use -- before the text"
+        data = argv[argv.index("-b") + 3]
+    else:
+        assert argv[argv.index("-b") + 2:] == ["enter"]
+        data = "\\n"
+    if pid in cfg["echo"]:
+        echo_input(pid, data)
+    else:
+        input_text(pid, data)
     sys.exit(0)
 
-sys.stderr.write(f"unexpected tmux args: {{argv!r}}\\n")
-sys.exit(1)
+fail(f"unexpected rex args: {{argv!r}}", 1)
 """
-        return self.install_script("tmux", body)
+        return self.install_script("rex", body)
 
-    def tmux_calls(self) -> list[list[str]]:
-        log_path = self.state_dir / "tmux_calls.jsonl"
+    def rex_calls(self) -> list[list[str]]:
+        log_path = self.state_dir / "rex_calls.jsonl"
         if not log_path.exists():
             return []
         return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
@@ -572,4 +682,66 @@ def sample_herdr_process_info() -> dict[str, dict[str, Any]]:
                 },
             },
         },
+    }
+
+
+def rex_block_id(n: int = 1) -> str:
+    return f"block:00000000-0000-0000-0000-{n:012d}"
+
+
+def rex_block(n: int = 1, label: str = "shell", **updates: Any) -> dict[str, Any]:
+    entry = {
+        "block_id": rex_block_id(n),
+        "label": label,
+        "creator_name": "com.superlogical.terminal",
+        "flavor": "com.superlogical.terminal.shell",
+        "placement": "placed",
+    }
+    entry.update(updates)
+    return entry
+
+
+def rex_session(
+    label: str = "demo",
+    session_id: str = "session:s1",
+    blocks: list[dict[str, Any]] | None = None,
+    **updates: Any,
+) -> dict[str, Any]:
+    spec = {"session_id": session_id, "label": label, "blocks": blocks if blocks is not None else [rex_block()]}
+    spec.update(updates)
+    return spec
+
+
+def rex_process(
+    name: str = "sh",
+    *,
+    argv0: str | None = None,
+    invoked_path: str | None = None,
+    script: str | None = None,
+    cwd: str | None = "/example",
+    dead: bool = False,
+    pid: int = 999999,
+) -> dict[str, Any]:
+    foreground: dict[str, Any] = {"pid": pid, "user_id": 1000, "name": name}
+    if argv0 is not None:
+        foreground["argv0"] = argv0
+    if invoked_path is not None:
+        foreground["invoked_path"] = invoked_path
+    if script is not None:
+        foreground["script"] = script
+    if cwd is not None:
+        foreground["cwd"] = cwd
+    return {
+        "last_exit": {"exit_code": 0} if dead else None,
+        "child": dict(foreground),
+        "foreground": dict(foreground),
+        "home": cwd or "/home/tester",
+    }
+
+
+def app_client(connection_state: str = "connected") -> dict[str, Any]:
+    return {
+        "client_id": "client:app",
+        "connection_state": connection_state,
+        "info": {"kind": "app", "name": "rexapp"},
     }

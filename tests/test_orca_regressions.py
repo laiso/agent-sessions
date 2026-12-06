@@ -156,15 +156,16 @@ os.access=lambda p,*a,**kw: access(casefolded(p),*a,**kw)
         self.customize_host(f"""import subprocess
 run=subprocess.run
 def observed(argv,**kwargs):
-    with open({str(log)!r},'a') as f: print(argv[1],kwargs.get('timeout'),file=f)
+    name = argv[2] if argv[0] == 'rex' else argv[1]
+    with open({str(log)!r},'a') as f: print(name,kwargs.get('timeout'),file=f)
     return run(argv,**kwargs)
 subprocess.run=observed
 """)
-        self.fake.install_tmux_stub()
+        self.fake.install_rex_stub()
         self.extra["AGENT_SESSIONS_ORCA"] = str(self.binary(self.fake.root / "orca", "alpha"))
         self.names()
-        self.rows("--source", "tmux")
-        self.assertEqual(log.read_text().splitlines(), ["bot 15", "worktree 15", "list-panes 5"])
+        self.rows("--source", "rex")
+        self.assertEqual(log.read_text().splitlines(), ["bot 15", "worktree 15", "ls 5"])
 
 
 class MailTests(CliCase):

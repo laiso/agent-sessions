@@ -1,4 +1,5 @@
-from tests.cli_cases import CliCase, pane
+from tests.cli_cases import CliCase
+from tests.helpers import rex_block, rex_block_id, rex_process, rex_session
 
 
 class AddressTests(CliCase):
@@ -14,45 +15,66 @@ class AddressTests(CliCase):
 
     def test_address_resolution(self):
         self.herdr(["first", "first", "foo/bar"])
-        self.fake.install_tmux_stub(
-            panes=[
-                pane(session_name="dev:server", window_index=1, pane_index=2),
-                pane(session_name="dev:server", window_index=2, pane_id="%2", pane_active=0),
-            ]
+        self.fake.install_rex_stub(
+            sessions=[rex_session("dev:server", blocks=[rex_block(1, "main"), rex_block(2, "other")],
+                                  focused=rex_block_id(1))],
+            process={rex_block_id(1): rex_process("cat"), rex_block_id(2): rex_process("cat")},
         )
         for address in ("herdr:a/b/first", "a/b/first", "herdr:w1:p0"):
             self.assertEqual(self.target_id(address), "w1:p0")
         self.assertEqual(self.target_id("herdr:a/b/first#w1:p1"), "w1:p1")
         self.assertEqual(self.target_id("herdr:a/b/foo/bar"), "w1:p2")
         for address in (
-            "tmux:dev:server",
+            "rex:dev:server",
             "dev:server",
-            "tmux:%1",
-            "dev:server:1.2",
-            "tmux:dev:server:1.2",
+            "rex:" + rex_block_id(1),
+            "dev:server/main",
+            "rex:dev:server/main",
         ):
-            self.assertEqual(self.target_id(address), "%1")
-        self.assertEqual(self.target_id("tmux:dev:server:2.0"), "%2")
+            self.assertEqual(self.target_id(address), rex_block_id(1))
+        for address in ("rex:dev:server/other", "dev:server/other"):
+            self.assertEqual(self.target_id(address), rex_block_id(2))
         self.herdr(["one"], "a/b/first")
         self.assertEqual(self.target_id("herdr:a/b/first"), "w1:p0")
-        self.fake.install_tmux_stub(panes=[pane(session_name="dev:server:1.2")])
-        self.assertEqual(self.target_id("tmux:dev:server:1.2"), "%1")
+        self.fake.install_rex_stub(
+            sessions=[rex_session("a/b/first", blocks=[rex_block(1, "one")])],
+            process={rex_block_id(1): rex_process("cat")},
+        )
+        self.assertEqual(self.target_id("rex:a/b/first"), rex_block_id(1))
+        self.herdr(["x"])
+        self.fake.install_rex_stub(
+            sessions=[rex_session("a/b", blocks=[rex_block(3, "foo/bar")])],
+            process={rex_block_id(3): rex_process("cat")},
+        )
+        for address in ("rex:a/b/foo/bar", "a/b/foo/bar"):
+            self.assertEqual(self.target_id(address), rex_block_id(3))
         self.herdr(["one"], "w1:p9")
-        self.fake.install_tmux_stub(panes=[pane(session_name="%99")])
-        for address in ("tmux:%99", "herdr:w1:p9"):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("block:00000000-0000-0000-0000-000000000099",
+                                  blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): rex_process("cat")},
+        )
+        for address in ("rex:block:00000000-0000-0000-0000-000000000099", "herdr:w1:p9"):
             self.cli("send", "--dry-run", address, "hi", code=4)
 
-        self.fake.install_tmux_stub(panes=[pane(pane_dead=1)])
-        for target in ("tmux:%1", "demo", "demo:0.0"):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): rex_process("sh", dead=True)},
+        )
+        for target in ("rex:" + rex_block_id(1), "demo", "demo/shell"):
             self.assertIn("dead", self.cli("send", "--dry-run", target, "hi", code=4).stderr)
 
     def test_candidate_addresses(self):
         self.herdr([str(i) for i in range(7)])
-        self.fake.install_tmux_stub(panes=[pane(session_name="a/b/0")])
+        self.fake.install_rex_stub(
+            sessions=[rex_session("a/b/0", blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): rex_process("cat")},
+        )
         hints = [f"  herdr:a/b/{i}  (herdr:w1:p{i})" for i in range(7)]
+        rex_hint = f"  rex:a/b/0/shell  (rex:{rex_block_id(1)})"
         for i in range(7):
             self.assertEqual(self.target_id(f"herdr:w1:p{i}"), f"w1:p{i}")
-        self.assertEqual(self.target_id("tmux:%1"), "%1")
+        self.assertEqual(self.target_id("rex:" + rex_block_id(1)), rex_block_id(1))
         for command in ("read", "send"):
 
             def check(target, code, expected):
@@ -65,88 +87,48 @@ class AddressTests(CliCase):
             check("herdr:a/b", 5, ["candidates:", *hints])
             check("herdr:a/b/MISSING", 4, ["did you mean:", *hints[:5]])
             check("herdr:A/b/0", 4, [])
-            check("a/b/0", 5, ["candidates:", hints[0], "  tmux:a/b/0:0.0  (tmux:%1)"])
-            check("tmux:a/b/0:9.0", 4, ["did you mean:", "  tmux:a/b/0:0.0  (tmux:%1)"])
+            check("a/b/0", 5, ["candidates:", hints[0], rex_hint])
+            check("rex:a/b/0/MISSING", 4, ["did you mean:", rex_hint])
 
 
-class SharedPaneTests(CliCase):
-    """Grouped tmux sessions list the same physical pane twice; its ID must still resolve."""
+class RexTargetTests(CliCase):
+    def test_duplicate_labels_get_an_id_suffix(self):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell"), rex_block(2, "shell")])],
+            process={rex_block_id(1): rex_process("cat"), rex_block_id(2): rex_process("cat")},
+        )
+        rows = self.rows("--source", "rex")
+        self.assertEqual([r["pane"] for r in rows], ["shell", "shell#" + rex_block_id(2)])
+        self.assertEqual(self.rows("send", "--dry-run", "rex:demo/shell", "hi")["target"]["pane_id"],
+                         rex_block_id(1))
+        self.assertEqual(
+            self.rows("send", "--dry-run", "rex:demo/shell#" + rex_block_id(2), "hi")["target"]["pane_id"],
+            rex_block_id(2))
 
-    def test_same_pane_under_two_sessions_is_not_ambiguous(self):
-        self.fake.install_tmux_stub(panes=[pane(session_name="alpha", pane_id="%0"),
-                                           pane(session_name="beta", pane_id="%0")],
-                                    captures={"%0": (0, "SHARED-PANE\n", "")})
-        for command in ("read", "send"):
-            args = [command, "tmux:%0"] if command == "read" else [command, "--dry-run", "tmux:%0", "hi"]
-            result = self.cli(*args, code=0)
-            self.assertNotIn("ambiguous", result.stderr)
-        self.assertIn("(%0)", self.cli("send", "--dry-run", "tmux:%0", "hi", code=0).stdout)
+    def test_same_session_label_in_two_sessions_is_ambiguous(self):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("dup", "session:s1", blocks=[rex_block(1, "shell")]),
+                      rex_session("dup", "session:s2", blocks=[rex_block(2, "other")])],
+            process={rex_block_id(1): rex_process("cat"), rex_block_id(2): rex_process("cat")},
+        )
+        for target in ("dup", "rex:dup"):
+            result = self.cli("send", "--dry-run", target, "hi", code=5)
+            self.assertIn("(rex:" + rex_block_id(1) + ")", result.stderr)
+            self.assertIn("(rex:" + rex_block_id(2) + ")", result.stderr)
+        self.assertEqual(self.rows("send", "--dry-run", "rex:dup/shell", "hi")["target"]["pane_id"],
+                         rex_block_id(1))
 
-    def test_two_different_panes_stay_ambiguous(self):
-        self.fake.install_tmux_stub(panes=[pane(session_name="same", pane_id="%1", window_index=0),
-                                           pane(session_name="same", pane_id="%2", window_index=1)])
-        result = self.cli("send", "--dry-run", "same", "hi", code=5)
-        self.assertIn("(tmux:%1)", result.stderr)
-
-    def test_conflicting_or_unknown_aliases_do_not_read_or_send(self):
-        for delta in ({"pid": 20}, {"start_time": ""}, {"pane_pid": "0"}, {"pane_pid": "invalid"},
-                      {"pane_title": "different"}, {"pane_dead": 1}, {"pane_current_path": "/other"},
-                      {"pane_current_command": "cat"}, {"pane_index": 2}):
-            with self.subTest(delta=delta):
-                self.fake.install_tmux_stub(panes=[pane(session_name="alpha"),
-                                                   pane(session_name="beta", **delta)])
-                start = len(self.fake.tmux_calls())
-                for args in (["read", "tmux:%1"], ["send", "--dry-run", "tmux:%1", "hi"],
-                             ["send", "tmux:%1", "hi"]):
-                    result = self.cli(*args, code=5)
-                    self.assertEqual(result.stderr.count("(tmux:%1)"), 2)
-                self.assertTrue(all(c[0] == "list-panes" for c in self.fake.tmux_calls()[start:]))
-
-    def test_empty_or_malformed_pane_ids_do_not_merge(self):
-        for pid in ("", "%?", "unknown"):
-            with self.subTest(pid=pid):
-                self.fake.install_tmux_stub(panes=[pane(session_name=s, pane_id=pid)
-                                                   for s in ("alpha", "beta")])
-                self.cli("read", "tmux:" + pid, code=5)
+    def test_dead_block_remains_read_only(self):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): rex_process("sh", dead=True)},
+            captures={rex_block_id(1): (0, "finished", "")},
+        )
+        self.assertIn("finished", self.cli("read", "rex:" + rex_block_id(1)).stdout)
+        self.assertIn("dead", self.cli("send", "--dry-run", "rex:" + rex_block_id(1), "hi", code=4).stderr)
 
     def test_duplicate_herdr_ids_stay_ambiguous(self):
         panes = [dict(workspace_id=w, pane_id="w1:p1", label="one") for w in ("a", "b")]
         self.fake.install_herdr_stub(snapshot={"result": {"snapshot": {"panes": panes}}})
         for args in (["read", "herdr:w1:p1"], ["send", "--dry-run", "herdr:w1:p1", "hi"]):
             self.cli(*args, code=5)
-
-    def test_session_specific_view_selects_matching_name(self):
-        self.fake.install_tmux_stub(panes=[pane(session_name="alpha"), pane(session_name="beta",
-            window_index=7, session_attached=1, window_active=0)])
-        for target, expected in (("tmux:%1", "alpha"), ("tmux:beta:7.0", "beta")):
-            preview = self.rows("send", "--dry-run", target, "hi")
-            self.assertEqual((preview["target"]["session"], preview["target"]["pane_id"]),
-                             (expected, "%1"))
-
-    def test_matching_unknown_identities_cannot_identify_a_shared_pane(self):
-        for unknown in ("", "?", "0"):
-            self.fake.install_tmux_stub(panes=[pane(session_name=name, start_time=unknown)
-                                               for name in ("alpha", "beta")])
-            self.cli("read", "tmux:%1", code=5)
-            self.cli("send", "--dry-run", "tmux:%1", "hi", code=5)
-
-    def test_dead_shared_pane_remains_read_only(self):
-        self.fake.install_tmux_stub(panes=[pane(session_name=name, pane_dead=1)
-                                           for name in ("alpha", "beta")],
-                                    captures={"%1": (0, "finished", "")})
-        self.assertIn("finished", self.cli("read", "tmux:%1").stdout)
-        self.assertIn("dead", self.cli("send", "--dry-run", "tmux:%1", "hi", code=4).stderr)
-
-    def test_conflicting_delivery_id_cannot_be_selected_by_name(self):
-        self.fake.install_herdr_stub(snapshot={"result": {"snapshot": {"panes": []}}})
-        for second, conflict in (("beta", {"start_time": 200}), ("alpha", {"pane_dead": 1})):
-            self.fake.install_tmux_stub(panes=[pane(session_name="alpha"),
-                                               pane(session_name=second, **conflict)])
-            start = len(self.fake.tmux_calls())
-            for target in ("alpha", "tmux:alpha", "alpha:0.0", "tmux:alpha:0.0"):
-                for args in (["read", target], ["send", "--dry-run", target, "hi"],
-                             ["send", target, "hi"]):
-                    with self.subTest(second=second, args=args):
-                        result = self.cli(*args, code=5)
-                        self.assertEqual(result.stderr.count("(tmux:%1)"), 2)
-            self.assertTrue(all(c[0] == "list-panes" for c in self.fake.tmux_calls()[start:]))
