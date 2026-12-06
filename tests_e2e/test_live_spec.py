@@ -1,4 +1,9 @@
-"""Independent spec-based live E2E tests against real Herdr, tmux, and Orca."""
+"""Independent spec-based live E2E tests against real Herdr, Rex, and Orca.
+
+Rex mutations (new sessions, sends) run ONLY against a disposable server on a
+private socket under a temporary directory. The default rex server and its
+live sessions are never modified; the disposable server is terminated by PID.
+"""
 
 from __future__ import annotations
 
@@ -31,31 +36,77 @@ def _real_orca_candidates() -> tuple[Path, Path]:
     return shim, appimage
 
 
-class IsolatedTmuxServer:
-    """Manages a disposable tmux server under a private TMUX_TMPDIR."""
+class IsolatedRexServer:
+    """A disposable rex server on a private socket, terminated by PID.
+
+    Never uses `rex server stop`: without an explicit private endpoint that
+    command can stop the host's default server. REX_SERVER points every rex
+    call in this environment at the private socket only.
+    """
 
     def __init__(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agent-sessions-e2e-tmux-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="agent-sessions-e2e-rex-")
         self.tmpdir = self._tmp.name
-        self.env = clean_base_env({"TMUX_TMPDIR": self.tmpdir})
+        self.socket = str(Path(self.tmpdir) / "server.sock")
+        self.endpoint = "unix://" + self.socket
+        self.env = clean_base_env({"REX_SERVER": self.endpoint})
+        self._proc: subprocess.Popen | None = None
+        self._log = open(Path(self.tmpdir) / "server.log", "w", encoding="utf-8")
 
-    def tmux(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def rex(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["tmux", "-f", "/dev/null", *args],
+            ["rex", "--autostart=false", *args],
             env=self.env,
             capture_output=True,
             text=True,
             check=check,
-            timeout=15.0,
+            timeout=20.0,
         )
 
-    def __enter__(self) -> "IsolatedTmuxServer":
+    def new_session(self, label: str, *command: str, keep_open: bool = False) -> dict[str, Any]:
+        args = ["new", label, "--json"]
+        if keep_open:
+            args.append("--keep-open")
+        result = self.rex(*args, "--", *command)
+        return json.loads(result.stdout)
+
+    def block_id(self, session: str) -> str:
+        result = self.rex("block", "ls", "-s", session, "-q", "--short=false")
+        return result.stdout.strip().splitlines()[0]
+
+    def __enter__(self) -> "IsolatedRexServer":
+        self._proc = subprocess.Popen(
+            ["rex", "server", "run", "--listen", self.socket,
+             "--state-dir", str(Path(self.tmpdir) / "state"),
+             "--restore=false", "--config", "/dev/null"],
+            env=self.env,
+            stdout=self._log,
+            stderr=self._log,
+        )
+        deadline = time.monotonic() + 20
+        while not Path(self.socket).exists():
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"isolated rex server exited: {self._read_log()}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"isolated rex server did not start: {self._read_log()}")
+            time.sleep(0.05)
         return self
+
+    def _read_log(self) -> str:
+        self._log.flush()
+        return Path(self.tmpdir, "server.log").read_text(encoding="utf-8", errors="replace")[-2000:]
 
     def __exit__(self, *exc: Any) -> None:
         try:
-            self.tmux("kill-server", check=False)
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5)
         finally:
+            self._log.close()
             self._tmp.cleanup()
 
 
@@ -80,22 +131,23 @@ class LiveE2ESpecTests(unittest.TestCase):
 
     def test_E2E_01_live_list_all_sources_and_formats(self) -> None:
         self._require_or_skip(shutil.which("herdr") is not None, "herdr not installed")
-        self._require_or_skip(shutil.which("tmux") is not None, "tmux not installed")
+        self._require_or_skip(shutil.which("rex") is not None, "rex not installed")
+        self._require_or_skip(len(self._live_herdr_panes()) > 0, "no live Herdr panes")
 
-        with IsolatedTmuxServer() as srv:
-            srv.tmux("new-session", "-d", "-s", "e2e-list", "-c", "/tmp", "cat")
-            time.sleep(0.2)
+        with IsolatedRexServer() as srv:
+            srv.new_session("e2e-list", "cat")
+            time.sleep(0.3)
 
             r_json = run_cli(["list", "--source", "all", "--format", "json"], env=srv.env)
             self.assertEqual(r_json.returncode, 0, r_json.stderr)
             rows = json.loads(r_json.stdout)
             sources = [r["source"] for r in rows]
             self.assertIn("herdr", sources)
-            self.assertIn("tmux", sources)
+            self.assertIn("rex", sources)
             self.assertIn("orca", sources)
-            # Order: herdr -> tmux -> orca
-            self.assertLess(sources.index("herdr"), sources.index("tmux"))
-            self.assertLess(sources.index("tmux"), sources.index("orca"))
+            # Order: herdr -> rex -> orca
+            self.assertLess(sources.index("herdr"), sources.index("rex"))
+            self.assertLess(sources.index("rex"), sources.index("orca"))
             for row in rows:
                 self.assertEqual(set(row.keys()), LIST_SCHEMA_KEYS)
 
@@ -104,7 +156,7 @@ class LiveE2ESpecTests(unittest.TestCase):
             self.assertEqual(r_tbl.returncode, 0, r_tbl.stderr)
             self.assertTrue(r_tbl.stdout.splitlines()[0].startswith("SOURCE"))
 
-            r_no_hdr = run_cli(["list", "--source", "tmux", "--no-header"], env=srv.env)
+            r_no_hdr = run_cli(["list", "--source", "rex", "--no-header"], env=srv.env)
             self.assertEqual(r_no_hdr.returncode, 0)
             self.assertNotIn("SOURCE", r_no_hdr.stdout)
             self.assertIn("e2e-list", r_no_hdr.stdout)
@@ -152,6 +204,10 @@ class LiveE2ESpecTests(unittest.TestCase):
             real_app_link = fake.home_dir / ".local" / "opt" / "orca" / "orca.AppImage"
             real_app_link.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(appimage, real_app_link)
+            # The AppImage needs the running app's runtime metadata from the real config.
+            real_runtime = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "orca" / "orca-runtime.json"
+            if real_runtime.exists():
+                os.symlink(real_runtime, fake.xdg_dir / "orca" / "orca-runtime.json")
 
             env_fb = fake.env({"PATH": f"{fake.bin_dir}:{os.environ.get('PATH', '')}"})
             res = run_cli(["list", "--source", "orca", "--format", "json"], env=env_fb)
@@ -189,26 +245,19 @@ class LiveE2ESpecTests(unittest.TestCase):
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["target"]["pane_id"], pane["pane_id"])
 
-    def test_E2E_04_live_tmux_isolated_read_send_dead_pane_loop(self) -> None:
-        self._require_or_skip(shutil.which("tmux") is not None, "tmux not installed")
+    def test_E2E_04_live_rex_isolated_read_send_dead_block_loop(self) -> None:
+        self._require_or_skip(shutil.which("rex") is not None, "rex not installed")
 
-        with IsolatedTmuxServer() as srv:
-            # 1) Live pane with ANSI output + cat
-            srv.tmux(
-                "new-session",
-                "-d",
-                "-s",
-                "e2e-loop",
-                "-c",
-                "/tmp",
-                "sh",
-                "-c",
+        with IsolatedRexServer() as srv:
+            # 1) Live block with ANSI output + cat
+            srv.new_session(
+                "e2e-loop", "sh", "-c",
                 "printf 'READY-1\\n\\033[32mCOLOR-OK\\033[0m\\nREADY-2\\n'; exec cat",
             )
-            time.sleep(0.3)
+            time.sleep(0.4)
 
             # Read JSON & table
-            r_json = run_cli(["read", "--format", "json", "--limit", "10", "tmux:e2e-loop"], env=srv.env)
+            r_json = run_cli(["read", "--format", "json", "--limit", "10", "rex:e2e-loop"], env=srv.env)
             self.assertEqual(r_json.returncode, 0, r_json.stderr)
             recs = json.loads(r_json.stdout)
             self.assertEqual(len(recs), 1)
@@ -218,43 +267,42 @@ class LiveE2ESpecTests(unittest.TestCase):
             self.assertIn("READY-1", recs[0]["body"])
             self.assertIn("COLOR-OK", recs[0]["body"])
 
-            r_tbl = run_cli(["read", "--format", "table", "--limit", "10", "tmux:e2e-loop"], env=srv.env)
+            r_tbl = run_cli(["read", "--format", "table", "--limit", "10", "rex:e2e-loop"], env=srv.env)
             self.assertEqual(r_tbl.returncode, 0, r_tbl.stderr)
             self.assertNotIn("\x1b", r_tbl.stdout)
             self.assertIn("COLOR-OK", r_tbl.stdout)
 
             # Live send with Enter, then read back to verify delivery
-            r_send = run_cli(["send", "--format", "json", "tmux:e2e-loop", "E2E-PING", "123"], env=srv.env)
+            r_send = run_cli(["send", "--format", "json", "rex:e2e-loop", "E2E-PING", "123"], env=srv.env)
             self.assertEqual(r_send.returncode, 0, r_send.stderr)
             send_data = json.loads(r_send.stdout)
             self.assertTrue(send_data["sent"])
             self.assertTrue(send_data["enter"])
             time.sleep(0.3)
 
-            r_after = run_cli(["read", "--format", "json", "--limit", "20", "tmux:e2e-loop"], env=srv.env)
+            r_after = run_cli(["read", "--format", "json", "--limit", "20", "rex:e2e-loop"], env=srv.env)
             self.assertEqual(r_after.returncode, 0, r_after.stderr)
             self.assertIn("E2E-PING 123", json.loads(r_after.stdout)[0]["body"])
 
             # Live send with --no-enter and -- '--flag'
             r_no_enter = run_cli(
-                ["send", "--no-enter", "tmux:e2e-loop", "--", "--flag-only"],
+                ["send", "--no-enter", "rex:e2e-loop", "--", "--flag-only"],
                 env=srv.env,
             )
             self.assertEqual(r_no_enter.returncode, 0, r_no_enter.stderr)
             time.sleep(0.2)
-            r_after2 = run_cli(["read", "--format", "json", "--limit", "20", "tmux:e2e-loop"], env=srv.env)
+            r_after2 = run_cli(["read", "--format", "json", "--limit", "20", "rex:e2e-loop"], env=srv.env)
             self.assertIn("--flag-only", json.loads(r_after2.stdout)[0]["body"])
 
-            # 2) Dead pane: readable by `read` (exit 0), rejected by `send` (exit 4)
-            srv.tmux("set-option", "-g", "remain-on-exit", "on")
-            srv.tmux("new-session", "-d", "-s", "e2e-dead", "-c", "/tmp", "sh", "-c", "echo DEAD-OUTPUT; exit 0")
-            time.sleep(0.4)
+            # 2) Dead block: readable by `read` (exit 0), rejected by `send` (exit 4)
+            srv.new_session("e2e-dead", "sh", "-c", "echo DEAD-OUTPUT; exit 0", keep_open=True)
+            time.sleep(0.5)
 
-            r_dead_read = run_cli(["read", "--format", "json", "tmux:e2e-dead:0.0"], env=srv.env)
+            r_dead_read = run_cli(["read", "--format", "json", "rex:e2e-dead"], env=srv.env)
             self.assertEqual(r_dead_read.returncode, 0, r_dead_read.stderr)
             self.assertIn("DEAD-OUTPUT", json.loads(r_dead_read.stdout)[0]["body"])
 
-            r_dead_send = run_cli(["send", "tmux:e2e-dead:0.0", "hello"], env=srv.env)
+            r_dead_send = run_cli(["send", "rex:e2e-dead", "hello"], env=srv.env)
             self.assertEqual(r_dead_send.returncode, 4, r_dead_send.stderr)
 
     def test_E2E_05_live_orca_read_schema_and_read_flags_unchanged(self) -> None:

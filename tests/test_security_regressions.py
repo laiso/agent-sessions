@@ -1,8 +1,8 @@
 import shutil
 import subprocess
 
-from tests.cli_cases import CliCase, pane
-from tests.helpers import CLI_PATH, sample_herdr_snapshot
+from tests.cli_cases import CliCase
+from tests.helpers import CLI_PATH, rex_block, rex_block_id, rex_process, rex_session, sample_herdr_snapshot
 
 
 class SecurityRegressionTests(CliCase):
@@ -26,31 +26,44 @@ class SecurityRegressionTests(CliCase):
 
     def test_incomplete_inventory_blocks_unqualified_operations(self):
         self.fake.install_script("herdr", "raise SystemExit(1)")
-        self.fake.install_tmux_stub(panes=[pane()])
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): rex_process("cat")},
+        )
         for args in (["read", "demo"], ["send", "demo", "hello"], ["send", "--dry-run", "demo", "hello"]):
             result = self.cli(*args, code=3)
             self.assertIn("qualify the target", result.stderr)
             self.assertFalse(result.stdout)
-        self.assertTrue(all(call[0] == "list-panes" for call in self.fake.tmux_calls()))
+        self.assertTrue(all(call[1] in ("ls", "session", "block") for call in self.fake.rex_calls()))
         self.assertEqual(self.rows("list")[0]["session"], "demo")
-        self.cli("send", "--dry-run", "tmux:demo", "hello")
+        self.cli("send", "--dry-run", "rex:demo", "hello")
 
         self.fake.install_herdr_stub(snapshot=sample_herdr_snapshot())
-        self.fake.install_tmux_stub(list_rc=1, list_stderr="error connecting to /tmp/test (Permission denied)")
+        self.fake.install_rex_stub(ls_rc=1, ls_stderr="Error: connecting to the Rex server: permission denied\n")
         self.cli("send", "my-app/1", "hello", code=3)
         self.cli("send", "--dry-run", "herdr:my-app/1", "hello")
 
-    def test_capture_refuses_reused_tmux_pane_id(self):
-        self.fake.install_tmux_stub(panes=[pane()], capture_identity="20:200:999999",
-                                    captures={"%1": (0, "other pane", "")})
-        result = self.cli("read", "--format", "json", "tmux:%1", code=6)
+    def test_capture_refuses_malformed_rex_block_identity(self):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell", block_id="block:not-a-uuid")])],
+            process={"block:not-a-uuid": rex_process("cat")},
+            captures={"block:not-a-uuid": (0, "other pane", "")},
+        )
+        result = self.cli("read", "--format", "json", "rex:block:not-a-uuid", code=6)
         self.assertFalse(result.stdout)
         self.assertIn("identity", result.stderr)
+        result = self.cli("send", "rex:block:not-a-uuid", "hello", code=6)
+        self.assertIn("identity", result.stderr)
+        self.assertFalse(any(call[1] == "send" for call in self.fake.rex_calls()))
 
-    def test_capture_of_retained_dead_pane_with_empty_pid(self):
-        self.fake.install_tmux_stub(panes=[pane(pane_dead=1, pane_pid="")],
-                                    captures={"%1": (0, "finished", "")})
-        self.assertEqual(self.rows("read", "tmux:%1")[0]["body"], "finished")
+    def test_read_of_dead_block_without_a_foreground_process(self):
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "shell")])],
+            process={rex_block_id(1): {"last_exit": {"exit_code": 0}}},
+            captures={rex_block_id(1): (0, "finished", "")},
+        )
+        self.assertEqual(self.rows("read", "rex:" + rex_block_id(1))[0]["body"], "finished")
+        self.cli("send", "rex:" + rex_block_id(1), "hello", code=4)
 
     def test_named_herdr_targets_reject_duplicate_delivery_id(self):
         panes = [dict(workspace_id=w, pane_id="w1:p1", label="one") for w in ("a", "b")]
@@ -62,10 +75,16 @@ class SecurityRegressionTests(CliCase):
 
     def test_backend_errors_are_safe_to_display(self):
         diagnostic = "first\x1b[31m\nsecond\u202e!"
-        self.fake.install_tmux_stub(list_rc=1, list_stderr=diagnostic)
-        listing = self.cli("list", "--source", "tmux", code=3)
-        self.fake.install_tmux_stub(panes=[pane()], send_rc=1, send_stderr=diagnostic)
-        sending = self.cli("send", "tmux:%1", "hello", code=6)
+        self.fake.install_rex_stub(ls_rc=1, ls_stderr=diagnostic)
+        listing = self.cli("list", "--source", "rex", code=3)
+        self.fake.install_rex_stub(
+            sessions=[rex_session("demo", blocks=[rex_block(1, "cat")])],
+            process={rex_block_id(1): rex_process("cat")},
+            echo=[rex_block_id(1)],
+            send_rc=1,
+            send_stderr=diagnostic,
+        )
+        sending = self.cli("send", "rex:" + rex_block_id(1), "hello", code=6)
         for result in (listing, sending):
             self.assertIn("first [31m second !", result.stderr)
             self.assertNotIn("\x1b", result.stderr)

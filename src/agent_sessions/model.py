@@ -24,6 +24,6 @@ class Session:
 
 
 @dataclass
-class TmuxSession(Session):
+class RexSession(Session):
     active: bool
-    delivery_identity: str = ""
+    session_id: str = ""

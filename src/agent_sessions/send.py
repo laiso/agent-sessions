@@ -1,13 +1,11 @@
 import json
 import unicodedata
-import uuid
 
-from . import observe, read
-from .model import Session, SourceError, TmuxSession
+from . import observe, read, rex
+from .model import Session, SourceError
 from .render import cell
 from .runner import Runner, output
 from .target import address
-from .tmux import DELIVERY_IDENTITY, validated_identity
 
 
 def message_text(words: list[str]) -> str:
@@ -24,74 +22,18 @@ def message_text(words: list[str]) -> str:
     return text
 
 
-def tmux_literal(message: str) -> str:
-    """tmux treats an argument ending in ';' as a command separator; '\\;' keeps it literal."""
-    return message[:-1] + "\\;" if message.endswith(";") else message
-
-
-def tmux_command(target: TmuxSession, data: str, buf: str) -> list[str]:
-    """One tmux invocation that pastes data into exactly one pane.
-
-    paste-buffer writes to the target pane only, even when synchronize-panes is on
-    (send-keys would reach every synchronized pane). Without -r, a newline in the
-    buffer is pasted as CR, which is the Enter key.
-    """
-    # if-shell -F evaluates in the same server that executes the paste. Only
-    # numeric identities and a generated buffer name enter the command string.
-    pid = target.pane_id
-    expected = validated_identity(target)
-    check = f"#{{==:{DELIVERY_IDENTITY}:#{{pane_dead}}:#{{pane_input_off}},{expected}:0:0}}"
-    return ["tmux", "set-buffer", "-b", buf, "--", tmux_literal(data),
-            ";", "if-shell", "-F", "-t", pid, check,
-            f"paste-buffer -d -b {buf} -t {pid} ; display-message -p {buf}-pasted",
-            f"display-message -p {buf}-refused"]
-
-
-class PaneUnavailable(SourceError):
-    """tmux checked the pane and did not paste: nothing was delivered."""
-
-
-def tmux_paste(target: TmuxSession, data: str, runner: Runner) -> None:
-    buf = f"agent-sessions-{uuid.uuid4().hex}"
-    argv = tmux_command(target, data, buf)
-    try:
-        # Hooks can print their own lines on this client. Only the selected
-        # branch's acknowledgement describes this particular paste.
-        lines = output(runner, argv).splitlines()
-        pasted = f"{buf}-pasted" in lines
-        refused = f"{buf}-refused" in lines
-        if refused and not pasted:
-            raise PaneUnavailable("target pane changed, exited, or has input disabled")
-        if not pasted or refused:
-            raise SourceError("missing or conflicting tmux paste acknowledgement")
-    except SourceError as exc:
-        try:
-            output(runner, ["tmux", "delete-buffer", "-b", buf])
-        except SourceError as cleanup:
-            if str(cleanup) not in (f"no buffer {buf}", f"unknown buffer: {buf}"):
-                raise type(exc)(f"{exc}; temporary buffer {buf} may remain ({cleanup})") from exc
-        raise
-
-
 def send_input(target: Session, message: str, enter: bool, runner: Runner) -> None:
     pid = target.pane_id
-    if target.source == "tmux":
-        if not isinstance(target, TmuxSession):
-            raise SourceError("missing tmux pane identity")
-        try:
-            tmux_paste(target, message, runner)
-        except PaneUnavailable as exc:
-            raise SourceError(f"nothing sent: {exc}") from exc
-        except SourceError as exc:
-            # A lost client acknowledgement can follow a successful paste.
-            raise SourceError(f"text delivery not confirmed: {exc}") from exc
+    if target.source == "rex":
+        if not rex.BLOCK_ID.fullmatch(pid):
+            raise SourceError("missing or invalid rex block identity")
+        scope = rex._scope(getattr(target, "session_id", ""), pid)
+        output(runner, rex.argv("send", *scope, "--", message))
         if enter:
             try:
-                tmux_paste(target, "\n", runner)
-            except PaneUnavailable as exc:
-                raise SourceError(f"text sent, Enter not sent: {exc}") from exc
+                output(runner, rex.argv("send-key", *scope, "enter"))
             except SourceError as exc:
-                raise SourceError(f"text sent, Enter delivery not confirmed: {exc}") from exc
+                raise SourceError(f"text sent, Enter failed: {exc}") from exc
         return
 
     text_cmd = ["herdr", "pane", "send-text", pid]

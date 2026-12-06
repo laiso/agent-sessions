@@ -8,6 +8,11 @@ import unittest
 from tests.helpers import (
     FakeEnvironment,
     LIST_SCHEMA_KEYS,
+    app_client,
+    rex_block,
+    rex_block_id,
+    rex_process,
+    rex_session,
     run_cli,
     sample_herdr_process_info,
     sample_herdr_snapshot,
@@ -20,57 +25,20 @@ class ListCommandSpecTests(unittest.TestCase):
             snapshot=sample_herdr_snapshot(),
             process_info=sample_herdr_process_info(),
         )
-        fake.install_tmux_stub(
-            panes=[
-                {
-                    "session_name": "demo",
-                    "window_index": "0",
-                    "pane_index": "0",
-                    "pane_id": "%0",
-                    "pane_title": "sleep",
-                    "pane_current_command": "sleep",
-                    "pane_pid": "999999",
-                    "pane_dead": "0",
-                    "pane_active": "1",
-                    "window_active": "1",
-                    "session_attached": "1",
-                    "pane_current_path": "/tmp/demo",
-                    "pid": "10",
-                    "start_time": "100",
-                },
-                {
-                    "session_name": "demo",
-                    "window_index": "0",
-                    "pane_index": "1",
-                    "pane_id": "%1",
-                    "pane_title": "bash",
-                    "pane_current_command": "bash",
-                    "pane_pid": "999998",
-                    "pane_dead": "0",
-                    "pane_active": "0",
-                    "window_active": "1",
-                    "session_attached": "1",
-                    "pane_current_path": "/tmp/demo",
-                    "pid": "10",
-                    "start_time": "100",
-                },
-                {
-                    "session_name": "demo",
-                    "window_index": "0",
-                    "pane_index": "2",
-                    "pane_id": "%2",
-                    "pane_title": "deadpane",
-                    "pane_current_command": "python3",
-                    "pane_pid": "999997",
-                    "pane_dead": "1",
-                    "pane_active": "0",
-                    "window_active": "1",
-                    "session_attached": "1",
-                    "pane_current_path": "/tmp/demo",
-                    "pid": "10",
-                    "start_time": "100",
-                },
-            ]
+        fake.install_rex_stub(
+            sessions=[
+                rex_session(
+                    "demo",
+                    blocks=[rex_block(1, "cat"), rex_block(2, "bash"), rex_block(3, "deadpane")],
+                    focused=rex_block_id(1),
+                    clients=[app_client()],
+                )
+            ],
+            process={
+                rex_block_id(1): rex_process("cat", cwd="/tmp/demo"),
+                rex_block_id(2): rex_process("bash", cwd="/tmp/demo"),
+                rex_block_id(3): rex_process("python3", cwd="/tmp/demo", dead=True),
+            },
         )
         orca_body = fake.make_orca_script_body(
             bots=[
@@ -133,12 +101,12 @@ class ListCommandSpecTests(unittest.TestCase):
             rows = json.loads(res.stdout)
             self.assertIsInstance(rows, list)
             sources = [r["source"] for r in rows]
-            # Spec: `all` queries Herdr, tmux, then Orca.
+            # Spec: `all` queries Herdr, Rex, then Orca.
             first_herdr = sources.index("herdr")
-            first_tmux = sources.index("tmux")
+            first_rex = sources.index("rex")
             first_orca = sources.index("orca")
-            self.assertLess(first_herdr, first_tmux)
-            self.assertLess(first_tmux, first_orca)
+            self.assertLess(first_herdr, first_rex)
+            self.assertLess(first_rex, first_orca)
             for row in rows:
                 self.assertEqual(set(row.keys()), LIST_SCHEMA_KEYS)
                 self.assertIsInstance(row["focused"], bool)
@@ -154,15 +122,26 @@ class ListCommandSpecTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 0)
             self.assertEqual(json.loads(r1.stdout), json.loads(r2.stdout))
 
-    def test_tmux_statuses_running_shell_dead(self) -> None:
+    def test_rex_statuses_running_shell_dead(self) -> None:
         with FakeEnvironment() as fake:
             self._setup_all_sources(fake)
-            res = run_cli(["--source", "tmux", "--format", "json"], env=fake.env())
+            res = run_cli(["--source", "rex", "--format", "json"], env=fake.env())
             self.assertEqual(res.returncode, 0, res.stderr)
             by_id = {r["pane_id"]: r for r in json.loads(res.stdout)}
-            self.assertEqual(by_id["%0"]["status"], "running")
-            self.assertEqual(by_id["%1"]["status"], "shell")
-            self.assertEqual(by_id["%2"]["status"], "dead")
+            self.assertEqual(by_id[rex_block_id(1)]["status"], "running")
+            self.assertEqual(by_id[rex_block_id(2)]["status"], "shell")
+            self.assertEqual(by_id[rex_block_id(3)]["status"], "dead")
+            self.assertTrue(by_id[rex_block_id(1)]["focused"])
+            self.assertFalse(by_id[rex_block_id(2)]["focused"])
+
+    def test_rex_never_autostarts_a_missing_server(self) -> None:
+        with FakeEnvironment() as fake:
+            self._setup_all_sources(fake)
+            run_cli(["--source", "rex", "--format", "json"], env=fake.env())
+            calls = fake.rex_calls()
+            self.assertTrue(calls)
+            for call in calls:
+                self.assertEqual(call[0], "--autostart=false")
 
     def test_orca_bot_fields_paused_stopped_specialty(self) -> None:
         with FakeEnvironment() as fake:
@@ -207,7 +186,7 @@ class ListCommandSpecTests(unittest.TestCase):
             res = run_cli(["--agents-only", "--format", "json"], env=fake.env())
             self.assertEqual(res.returncode, 0, res.stderr)
             rows = json.loads(res.stdout)
-            # Non-agent herdr pane (w2:p1) and non-agent tmux panes should be excluded
+            # Non-agent herdr pane (w2:p1) and non-agent rex blocks should be excluded
             for row in rows:
                 if row["source"] != "orca":
                     self.assertIsNotNone(row["agent"])
@@ -234,13 +213,21 @@ class ListCommandSpecTests(unittest.TestCase):
             for line in narrow.stdout.splitlines():
                 self.assertLessEqual(len(line), 60)
 
-    def test_missing_tmux_server_counts_as_empty_exit_0(self) -> None:
+    def test_missing_rex_server_counts_as_empty_exit_0(self) -> None:
         with FakeEnvironment() as fake:
-            fake.install_tmux_stub(
-                list_rc=1,
-                list_stderr="no server running on /tmp/tmux-1000/default\n",
+            fake.install_rex_stub(
+                ls_rc=4,
+                ls_stderr="Error: no Rex server is running at /run/user/1000/rex/server.sock, and autostart is disabled\n",
             )
-            res = run_cli(["--source", "tmux", "--format", "json"], env=fake.env())
+            res = run_cli(["--source", "rex", "--format", "json"], env=fake.env())
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout), [])
+
+            fake.install_rex_stub(
+                ls_rc=4,
+                ls_stderr="Error: REX_SERVER: no Rex server is running at /tmp/private.sock, and autostart is disabled\n",
+            )
+            res = run_cli(["--source", "rex", "--format", "json"], env=fake.env())
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout), [])
 
@@ -254,7 +241,7 @@ class ListCommandSpecTests(unittest.TestCase):
 
     def test_all_sources_fail_exits_3_and_unreadable_orca_not_success(self) -> None:
         with FakeEnvironment() as fake:
-            # No herdr, no tmux, no orca installed
+            # No herdr, no rex, no orca installed
             res = run_cli(["--source", "all", "--format", "json"], env=fake.env())
             self.assertEqual(res.returncode, 3)
 
@@ -262,6 +249,7 @@ class ListCommandSpecTests(unittest.TestCase):
         with FakeEnvironment() as fake:
             for bad_args in (
                 ["--source", "bogus"],
+                ["--source", "tmux"],
                 ["--format", "yaml"],
                 ["--width", "0"],
                 ["--width", "-5"],

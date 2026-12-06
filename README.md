@@ -1,13 +1,13 @@
 # agent-sessions
 
-List Herdr and tmux panes alongside Orca bots—showing agent, status, foreground command, and working directory—and read their output or send messages to panes and Orca bots.
+List Herdr and Rex panes alongside Orca bots—showing agent, status, foreground command, and working directory—and read their output or send messages to panes and Orca bots.
 
 Run the launcher from the repository with Python 3.11 or later. No Python packages are required.
 
 ```sh
 ./agent-sessions
 ./agent-sessions --source herdr --agents-only
-./agent-sessions --source tmux --format json
+./agent-sessions --source rex --format json
 ./agent-sessions --source orca
 ./agent-sessions --no-header --width 100
 ```
@@ -15,31 +15,33 @@ Run the launcher from the repository with Python 3.11 or later. No Python packag
 Example output:
 
 ```text
-SOURCE  SESSION  PANE  AGENT  STATUS   COMMAND          CWD
-herdr   my-app   1     agy    idle     agy              ~/work/my-app
-tmux    demo     0.0   -      running  sleep 300        ~/work/demo
-orca    helper   home  codex  idle     Code review      ~/work/helper
+SOURCE  SESSION  PANE   AGENT  STATUS   COMMAND          CWD
+herdr   my-app   1      agy    idle     agy              ~/work/my-app
+rex     demo     shell  -      running  sleep            ~/work/demo
+orca    helper   home   codex  idle     Code review      ~/work/helper
 ```
 
 | Option | Description |
 |---|---|
-| `--source all\|herdr\|tmux\|orca` | Sources to read (`all` queries Herdr, tmux, then Orca). Defaults to `all`. |
+| `--source all\|herdr\|rex\|orca` | Sources to read (`all` queries Herdr, Rex, then Orca). Defaults to `all`. |
 | `--format table\|json` | Defaults to a table. JSON also includes pane IDs, focus state, and full paths. |
 | `--agents-only` | Show panes with an identified agent and all Orca bots. |
 | `--no-header` | Omit the table header. |
 | `--width N` | Table width (untruncated when piped). |
 
-Herdr reports the agent’s internal status. For recognized agents in tmux, list reads the visible screen. An input prompt indicates `idle`. A visible completed turn at an unfocused prompt indicates `done`. A recognized permission dialog indicates `blocked`. This is a snapshot estimate: tmux does not supply Herdr’s history of which turns the user has seen. Busy, unreadable, and unrecognized agent screens retain `running`. Shells and exited panes retain `shell` and `dead`.
+Herdr reports the agent’s internal status. Rex reports the status a program publishes with the OSC 7501 Program Status Protocol (`working`, `blocked`, `done`, `idle`; an unrecognized report shows `unknown`). For recognized agents that publish no status, list reads the visible screen: an input prompt indicates `idle`, a visible completed turn at an unfocused prompt indicates `done`, and a recognized permission dialog indicates `blocked`. This screen estimate is a snapshot; Rex does not supply Herdr’s history of which turns the user has seen. Busy, unreadable, and unrecognized agent screens retain `running`. Shells and exited blocks retain `shell` and `dead`.
 
 Each list JSON object contains `source`, `session`, `pane`, `pane_id`, `agent`, `status`, `command`, `cwd`, `focused`, and `specialty`.
 
 Each Orca row represents one bot. SESSION is its name, PANE is `home`, COMMAND is its specialty, and CWD is its home worktree. A paused bot shows `paused`; a home with no agents shows `stopped`. Bots remain visible when their home cannot be read. JSON includes `specialty`, which is null for other sources and for bots without a specialty.
 
-Listing exits with `0` when at least one source can be read, `2` for invalid arguments, or `3` when all requested sources fail. A missing tmux server counts as an empty result. With `--source orca` alone, an unreadable bot list produces an empty result and exits silently with `0`. With `--source all`, an unreadable Orca source does not count as a success. If Herdr and tmux also fail, the exit code is `3`.
+Each Rex row represents one terminal block placed in a window. SESSION is the session label, PANE is the block label (a repeated label within a session gains a `#BLOCK_ID` suffix), and `pane_id` is the full `block:…` ID. COMMAND is the foreground process name plus its script when Rex can read them; Rex never exposes full process arguments. A block is `focused` when it is the active window’s focused block and a real client (not the querying CLI) is attached.
+
+Listing exits with `0` when at least one source can be read, `2` for invalid arguments, or `3` when all requested sources fail. A missing Rex server counts as an empty result; agent-sessions never starts one (`--autostart=false`). With `--source orca` alone, an unreadable bot list produces an empty result and exits silently with `0`. With `--source all`, an unreadable Orca source does not count as a success. If Herdr and Rex also fail, the exit code is `3`.
 
 ## Platforms and Orca discovery
 
-Linux is the primary platform. Linux reads tmux process arguments from `/proc`. On macOS, one `ps` snapshot per collection supplies the newest direct child’s command, or the pane process’s own command. Both platforms fall back to the tmux command name when process details are unavailable. macOS reports arguments as one string, so agent identification is less precise for paths containing spaces.
+Linux is the primary platform. Rex process details come from the Rex server’s block API, so they work wherever the `rex` CLI can reach a server; when a block’s process cannot be read, the row keeps unknown details. Set `REX_SERVER` (or pass `-S` to the CLI yourself) to select a non-default server; agent-sessions inherits the environment.
 
 Set `AGENT_SESSIONS_ORCA` to select a CLI explicitly. It takes precedence over `ORCA_CLI_COMMAND`. Otherwise the launcher checks only these known locations, in order, without searching PATH:
 
@@ -53,12 +55,12 @@ Automatic candidates must resolve to executable regular files owned by the curre
 ## Read a session
 
 `read` captures terminal output or reads an Orca bot’s messages without marking them read.
-Use the same pane addresses as for `send`, including dead panes. An unprefixed name searches
-Herdr and tmux. An Orca bot requires the explicit `orca:` prefix.
+Use the same pane addresses as for `send`, including dead blocks. An unprefixed name searches
+Herdr and Rex. An Orca bot requires the explicit `orca:` prefix.
 
 ```sh
 ./agent-sessions read herdr:my-app/1
-./agent-sessions read --limit 10 tmux:demo
+./agent-sessions read --limit 10 rex:demo
 ./agent-sessions read --format json --limit 2 orca:helper
 ```
 
@@ -70,11 +72,13 @@ For terminals it counts lines (default 50) after trailing empty lines are remove
 Each capture produces one record, even for an empty pane. For Orca it counts messages
 (default 20), returning the most recent matches in chronological order.
 
+A Rex capture holds the block’s scrollback plus its screen; while a full-screen program runs on the alternate screen, it holds only that program’s screen. agent-sessions reads only the tail of the capture through the server’s `format` and `blob_read` block methods, so a large scrollback is never transferred whole.
+
 All sources use the same JSON fields. Use `structured` (or `type`) to tell the two kinds apart:
 
 - `structured: true` — an Orca message. `type` is Orca's message type (`handoff`, `question`,
   `status`, `escalation`, `worker_done`, …) and `from`, `to` and `subject` can be null.
-- `structured: false` — raw terminal text from Herdr or tmux. `type` is always
+- `structured: false` — raw terminal text from Herdr or Rex. `type` is always
   `terminal-output`, `body` is the captured text as-is, and `id`, `to`, `subject` and
   `thread_id` are null. Interpret it yourself; it carries no message semantics.
 
@@ -101,12 +105,12 @@ These examples show a structured Orca message and a raw terminal capture from tw
 ```json
 [
   {
-    "source": "tmux",
-    "target": "tmux:demo:0.0",
+    "source": "rex",
+    "target": "rex:demo/shell",
     "id": null,
     "type": "terminal-output",
     "structured": false,
-    "from": "tmux:demo:0.0",
+    "from": "rex:demo/shell",
     "to": null,
     "subject": null,
     "body": "Tests passed.\nReady.",
@@ -125,7 +129,7 @@ known chat or run appear as `bot:NAME`. Other handles appear verbatim. Mail addr
 whose bot has never dispatched a worker cannot be attributed through that run. Messages older
 than the 1000-message inbox window are unavailable. An empty mailbox produces `[]` in JSON.
 
-A missing tmux server is a readable source with zero panes, so a named tmux read exits with `4`. Unprefixed reads and sends exit with `3` if an installed pane backend fails to return its inventory. Use a `herdr:` or `tmux:` prefix to select the backend explicitly.
+A missing Rex server is a readable source with zero blocks, so a named Rex read exits with `4`. Unprefixed reads and sends exit with `3` if an installed pane backend fails to return its inventory. Use a `herdr:` or `rex:` prefix to select the backend explicitly.
 
 | Read exit code | Meaning |
 |---|---|
@@ -143,9 +147,9 @@ Preview the target and message with `--dry-run`. For panes, `send` follows the m
 ```sh
 ./agent-sessions send --dry-run herdr:my-app/1 'How is the build going?'
 ./agent-sessions send herdr:w1:p1 'How is the build going?'
-./agent-sessions send tmux:demo echo hello
-./agent-sessions send --no-enter tmux:demo:0.0 -- '--help'
-./agent-sessions send --dry-run --format json tmux:%12 'What is next?'
+./agent-sessions send rex:demo echo hello
+./agent-sessions send --no-enter rex:demo/shell -- '--help'
+./agent-sessions send --dry-run --format json rex:block:01a24447-a2ce-75c8-899a-7dd52f389cd8 'What is next?'
 ```
 
 ```text
@@ -153,9 +157,11 @@ Would send to herdr my-app/1 (w1:p1) [agy, idle]
 > How is the build going? ⏎
 ```
 
-Use `herdr:SESSION/PANE` or `herdr:PANE_ID` for Herdr. Use `tmux:SESSION` for the active pane, `tmux:SESSION:WINDOW.PANE` for an indexed pane, or `tmux:%ID` for a pane ID. Only name-based targets can omit the source prefix. IDs such as `w1:p1` and `%12` require it. Ambiguous matches print the candidates to stderr. A pane that appears under several grouped tmux sessions is one pane, so its ID still resolves.
+Use `herdr:SESSION/PANE` or `herdr:PANE_ID` for Herdr. Use `rex:SESSION` for the session’s active block, `rex:SESSION/PANE` for a named block, or `rex:BLOCK_ID` for a full block ID (`block:` followed by the UUID; short IDs are not accepted). Only name-based targets can omit the source prefix. IDs such as `w1:p1` and `block:…` require it. Ambiguous matches print the candidates to stderr.
 
-After sending, the CLI polls for confirmation without resending. Orca checks the acknowledged message ID, content and recipient against inbox records. For Herdr and tmux, the CLI captures the initial screen before sending any input. If that capture fails, it exits with code `6` and reports that nothing was sent. A new submitted transcript entry and fresh prompt, a returned shell prompt after the command, or a second terminal echo can confirm submission. With `--no-enter`, the check confirms visible staged text. A menu that immediately consumes a shortcut such as `y` can leave its delivery unconfirmed. A draft left in the composer, unreadable output, or an unsupported screen can result in exit `6` with `未確認`. Check the pane or mailbox before retrying. Dry runs only preview the target.
+Rex receives the exact message text after a `--` separator (`rex send -s SESSION -b BLOCK -- TEXT`), then `rex send-key -s SESSION -b BLOCK enter` for Enter; nothing is escaped or reinterpreted. A block whose program has exited (`dead`) can be read but not sent to.
+
+After sending, the CLI polls for confirmation without resending. Orca checks the acknowledged message ID, content and recipient against inbox records. For Herdr and Rex, the CLI captures the initial screen before sending any input. If that capture fails, it exits with code `6` and reports that nothing was sent. A new submitted transcript entry and fresh prompt, a returned shell prompt after the command, or a second terminal echo can confirm submission. With `--no-enter`, the check confirms visible staged text. A menu that immediately consumes a shortcut such as `y` can leave its delivery unconfirmed. A draft left in the composer, unreadable output, or an unsupported screen can result in exit `6` with `未確認`. Check the pane or mailbox before retrying. Dry runs only preview the target.
 
 A confirmed send returns a delivery receipt. Choose `--format text` (the default) or `--format json`. List and read offer tables for collections. Passing `--format table` to send exits with `2`. A JSON receipt contains `sent`, `dry_run`, `enter`, `target`, and `message`. The resolved `target` is a list-format JSON object. Candidate suggestions for a missing or ambiguous pane include its name and the full ID-based address.
 
@@ -166,7 +172,7 @@ Message arguments are joined with one space. Put `--` before a message starting 
 | 0 | Sent or previewed |
 | 2 | Invalid arguments or message |
 | 3 | Source unavailable or inventory incomplete for an unprefixed target |
-| 4 | Target missing or dead pane |
+| 4 | Target missing or dead block |
 | 5 | Ambiguous target |
 | 6 | Sender terminal setup failed, or delivery could not be confirmed |
 
@@ -192,8 +198,8 @@ python3 -m unittest discover -s tests
 E2E_REQUIRE_ALL=1 ./run-e2e-tests.sh
 ```
 
-The live suite requires Herdr with at least one pane, tmux, and a running Orca installation whose application binary at a known location can list at least one bot. The macOS bundle discovery test checks that the bundled CLI runs `bot list --json` once. An empty list completes that check successfully. A nonempty list must be followed by one `worktree ps --json` query. The independent live suite also exercises the Linux shim and AppImage paths. The read tests require a Herdr pane with output and a `claude` bot with inbox messages. They compare the read flag for each returned message before and after the read. Missing prerequisites skip the affected tests. Strict mode fails on missing prerequisites and allows skips for scenarios specific to another OS.
+The live suite requires Herdr with at least one pane, the `rex` CLI, and a running Orca installation whose application binary at a known location can list at least one bot. The macOS bundle discovery test checks that the bundled CLI runs `bot list --json` once. An empty list completes that check successfully. A nonempty list must be followed by one `worktree ps --json` query. The independent live suite also exercises the Linux shim and AppImage paths. The read tests require a Herdr pane with output and a `claude` bot with inbox messages. They compare the read flag for each returned message before and after the read. Missing prerequisites skip the affected tests. Strict mode fails on missing prerequisites and allows skips for scenarios specific to another OS.
 
-With `E2E_ORCA_SEND_TO` unset the suite only previews Orca messages. The optional delivery test sends one message to the explicitly named bot, checks the inbox, and closes its dedicated terminal when run from a plain shell. In an Orca session the test uses its native caller identity. Strict mode also skips this test without opt-in. Live Herdr tests read or preview; tmux delivery uses disposable panes on an isolated server.
+With `E2E_ORCA_SEND_TO` unset the suite only previews Orca messages. The optional delivery test sends one message to the explicitly named bot, checks the inbox, and closes its dedicated terminal when run from a plain shell. In an Orca session the test uses its native caller identity. Strict mode also skips this test without opt-in. Live Herdr tests read or preview only.
 
-Previous live checks on macOS found and invoked the bundled Orca CLI. The macOS `ps` parsing also runs in the live suite against the real process table, because Linux procps accepts the same `ps` options.
+Every live Rex test that creates sessions or sends input runs against a disposable Rex server on a private Unix socket under a temporary directory (`REX_SERVER=unix://…`), started with `rex server run --listen … --restore=false` and terminated by PID. The default Rex server and its live sessions are never modified, and the suite never runs `rex server stop`. Read-only live checks (list, read, dry-run previews) may use the default server.

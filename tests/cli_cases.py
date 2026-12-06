@@ -7,26 +7,6 @@ from textwrap import indent
 from tests.helpers import FakeEnvironment, run_cli
 
 
-def pane(**updates):
-    fields = dict(
-        session_name="demo",
-        window_index=0,
-        pane_index=0,
-        pane_id="%1",
-        pane_title="",
-        pane_current_command="sh",
-        pane_pid="999999",
-        pane_dead=0,
-        pane_active=1,
-        window_active=1,
-        session_attached=0,
-        pane_current_path="/example",
-        pid=10,
-        start_time=100,
-    )
-    return {**fields, **updates}
-
-
 class CliCase(unittest.TestCase):
     def setUp(self):
         self.fake = FakeEnvironment()

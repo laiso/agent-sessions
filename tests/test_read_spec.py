@@ -9,6 +9,10 @@ from tests.helpers import (
     FakeEnvironment,
     ISO_UTC_RE,
     READ_SCHEMA_KEYS,
+    rex_block,
+    rex_block_id,
+    rex_process,
+    rex_session,
     run_cli,
     sample_herdr_process_info,
     sample_herdr_snapshot,
@@ -25,44 +29,18 @@ class ReadCommandSpecTests(unittest.TestCase):
                 "w2:p1": (0, "\n\n", ""),
             },
         )
-        fake.install_tmux_stub(
-            panes=[
-                {
-                    "session_name": "demo",
-                    "window_index": "0",
-                    "pane_index": "0",
-                    "pane_id": "%0",
-                    "pane_title": "sh",
-                    "pane_current_command": "cat",
-                    "pane_pid": "999999",
-                    "pane_dead": "0",
-                    "pane_active": "1",
-                    "window_active": "1",
-                    "session_attached": "1",
-                    "pane_current_path": "/tmp/demo",
-                    "pid": "10",
-                    "start_time": "100",
-                },
-                {
-                    "session_name": "dead-sess",
-                    "window_index": "0",
-                    "pane_index": "0",
-                    "pane_id": "%9",
-                    "pane_title": "exited",
-                    "pane_current_command": "sh",
-                    "pane_pid": "999991",
-                    "pane_dead": "1",
-                    "pane_active": "1",
-                    "window_active": "1",
-                    "session_attached": "0",
-                    "pane_current_path": "/tmp/dead",
-                    "pid": "10",
-                    "start_time": "100",
-                },
+        fake.install_rex_stub(
+            sessions=[
+                rex_session("demo", blocks=[rex_block(1, "cat")]),
+                rex_session("dead-sess", "session:s2", blocks=[rex_block(9, "exited")]),
             ],
+            process={
+                rex_block_id(1): rex_process("cat", cwd="/tmp/demo"),
+                rex_block_id(9): rex_process("sh", cwd="/tmp/dead", dead=True),
+            },
             captures={
-                "%0": (0, "alpha\n\x1b[32mgreen\x1b[0m\x07\nbeta\n\n", ""),
-                "%9": (0, "last words before exit\n\n", ""),
+                rex_block_id(1): (0, "alpha\n\x1b[32mgreen\x1b[0m\x07\nbeta\n\n", ""),
+                rex_block_id(9): (0, "last words before exit\n\n", ""),
             },
         )
         orca_body = fake.make_orca_script_body(
@@ -117,29 +95,29 @@ class ReadCommandSpecTests(unittest.TestCase):
         with FakeEnvironment() as fake:
             self._install_common(fake)
             r_herdr = run_cli(["read", "--format", "json", "herdr:my-app/1"], env=fake.env())
-            r_tmux = run_cli(["read", "--format", "json", "tmux:demo"], env=fake.env())
+            r_rex = run_cli(["read", "--format", "json", "rex:demo"], env=fake.env())
             r_orca = run_cli(["read", "--format", "json", "orca:helper"], env=fake.env())
 
-            for label, r in (("herdr", r_herdr), ("tmux", r_tmux), ("orca", r_orca)):
+            for label, r in (("herdr", r_herdr), ("rex", r_rex), ("orca", r_orca)):
                 self.assertEqual(r.returncode, 0, f"{label}: {r.stderr}")
 
             d_herdr = json.loads(r_herdr.stdout)
-            d_tmux = json.loads(r_tmux.stdout)
+            d_rex = json.loads(r_rex.stdout)
             d_orca = json.loads(r_orca.stdout)
 
             self.assertEqual(len(d_herdr), 1)
-            self.assertEqual(len(d_tmux), 1)
+            self.assertEqual(len(d_rex), 1)
             self.assertEqual(len(d_orca), 3)
 
             # Exact same 11-field schema on every record across all 3 sources
-            for rec in [*d_herdr, *d_tmux, *d_orca]:
+            for rec in [*d_herdr, *d_rex, *d_orca]:
                 self.assertEqual(set(rec.keys()), READ_SCHEMA_KEYS)
                 self.assertRegex(rec["timestamp"], ISO_UTC_RE)
 
             # Raw terminal sources: structured=False, type="terminal-output", null id/to/subject/thread_id
             for rec, expected_src, expected_target in (
                 (d_herdr[0], "herdr", "herdr:my-app/1"),
-                (d_tmux[0], "tmux", "tmux:demo:0.0"),
+                (d_rex[0], "rex", "rex:demo/cat"),
             ):
                 self.assertEqual(rec["source"], expected_src)
                 self.assertEqual(rec["target"], expected_target)
@@ -182,10 +160,11 @@ class ReadCommandSpecTests(unittest.TestCase):
             self.assertIn("red\tcol", r_tbl.stdout)
             self.assertIn("terminal-output", r_tbl.stdout)
 
-            # tmux: JSON preserves ANSI + BEL (\x07); table strips both
-            t_json = run_cli(["read", "--format", "json", "tmux:%0"], env=fake.env())
+            # rex: JSON preserves ANSI + BEL (\x07); table strips both
+            t_json = run_cli(["read", "--format", "json", "rex:" + rex_block_id(1)], env=fake.env())
+            self.assertEqual(t_json.returncode, 0, t_json.stderr)
             self.assertIn("\x1b[32mgreen\x1b[0m\x07", json.loads(t_json.stdout)[0]["body"])
-            t_tbl = run_cli(["read", "tmux:%0"], env=fake.env())
+            t_tbl = run_cli(["read", "rex:" + rex_block_id(1)], env=fake.env())
             self.assertNotIn("\x1b", t_tbl.stdout)
             self.assertNotIn("\x07", t_tbl.stdout)
             self.assertIn("green", t_tbl.stdout)
@@ -212,10 +191,10 @@ class ReadCommandSpecTests(unittest.TestCase):
             self.assertEqual(r_empty_orca.returncode, 0, r_empty_orca.stderr)
             self.assertEqual(json.loads(r_empty_orca.stdout), [])
 
-    def test_read_dead_tmux_pane_succeeds(self) -> None:
+    def test_read_dead_rex_block_succeeds(self) -> None:
         with FakeEnvironment() as fake:
             self._install_common(fake)
-            res = run_cli(["read", "--format", "json", "tmux:dead-sess:0.0"], env=fake.env())
+            res = run_cli(["read", "--format", "json", "rex:dead-sess/exited"], env=fake.env())
             self.assertEqual(res.returncode, 0, res.stderr)
             recs = json.loads(res.stdout)
             self.assertEqual(len(recs), 1)
@@ -224,9 +203,9 @@ class ReadCommandSpecTests(unittest.TestCase):
     def test_read_limit_for_terminals_and_orca(self) -> None:
         with FakeEnvironment() as fake:
             self._install_common(fake)
-            r_tmux = run_cli(["read", "--format", "json", "--limit", "2", "tmux:demo"], env=fake.env())
-            self.assertEqual(r_tmux.returncode, 0, r_tmux.stderr)
-            lines = json.loads(r_tmux.stdout)[0]["body"].splitlines()
+            r_rex = run_cli(["read", "--format", "json", "--limit", "2", "rex:demo"], env=fake.env())
+            self.assertEqual(r_rex.returncode, 0, r_rex.stderr)
+            lines = json.loads(r_rex.stdout)[0]["body"].splitlines()
             self.assertEqual(len(lines), 2)
             self.assertEqual(lines[-1], "beta")
 
@@ -236,18 +215,33 @@ class ReadCommandSpecTests(unittest.TestCase):
             ids = [m["id"] for m in json.loads(r_orca.stdout)]
             self.assertEqual(ids, ["msg_2", "msg_3"])
 
-    def test_unprefixed_target_searches_herdr_and_tmux_not_orca_and_ids_require_prefix(self) -> None:
+    def test_read_rex_large_scrollback_reads_only_the_tail(self) -> None:
+        with FakeEnvironment() as fake:
+            text = "".join(f"line-{i}\n" for i in range(1, 5001))
+            fake.install_rex_stub(
+                sessions=[rex_session("big", blocks=[rex_block(1, "cat")])],
+                process={rex_block_id(1): rex_process("cat")},
+                captures={rex_block_id(1): (0, text, "")},
+            )
+            res = run_cli(["read", "--format", "json", "--limit", "3", "rex:big"], env=fake.env())
+            self.assertEqual(res.returncode, 0, res.stderr)
+            body = json.loads(res.stdout)[0]["body"]
+            self.assertEqual(body.splitlines(), ["line-4998", "line-4999", "line-5000"])
+            calls = fake.rex_calls()
+            self.assertTrue(any(c[:2] == ["--autostart=false", "block"] and "blob_read" in c for c in calls))
+
+    def test_unprefixed_target_searches_herdr_and_rex_not_orca_and_ids_require_prefix(self) -> None:
         with FakeEnvironment() as fake:
             self._install_common(fake)
             # Unprefixed Herdr name works
             self.assertEqual(run_cli(["read", "--format", "json", "my-app/1"], env=fake.env()).returncode, 0)
-            # Unprefixed tmux name works
+            # Unprefixed rex session name works (selects the active block)
             self.assertEqual(run_cli(["read", "--format", "json", "demo"], env=fake.env()).returncode, 0)
             # Unprefixed Orca bot name must NOT match Orca -> exit 4
             self.assertEqual(run_cli(["read", "helper"], env=fake.env()).returncode, 4)
             # Unprefixed IDs must NOT match -> exit 4
             self.assertEqual(run_cli(["read", "w1:p1"], env=fake.env()).returncode, 4)
-            self.assertEqual(run_cli(["read", "%0"], env=fake.env()).returncode, 4)
+            self.assertEqual(run_cli(["read", rex_block_id(1)], env=fake.env()).returncode, 4)
 
     def test_read_exit_codes_2_3_4_5_6(self) -> None:
         # Exit 2: invalid arguments / limit out of 1..1000
@@ -255,11 +249,11 @@ class ReadCommandSpecTests(unittest.TestCase):
             self._install_common(fake)
             for bad in (
                 ["read"],
-                ["read", "--limit", "0", "tmux:demo"],
-                ["read", "--limit", "-1", "tmux:demo"],
-                ["read", "--limit", "1001", "tmux:demo"],
-                ["read", "--limit", "abc", "tmux:demo"],
-                ["read", "--format", "text", "tmux:demo"],
+                ["read", "--limit", "0", "rex:demo"],
+                ["read", "--limit", "-1", "rex:demo"],
+                ["read", "--limit", "1001", "rex:demo"],
+                ["read", "--limit", "abc", "rex:demo"],
+                ["read", "--format", "text", "rex:demo"],
             ):
                 with self.subTest(args=bad):
                     res = run_cli(bad, env=fake.env())
@@ -281,10 +275,10 @@ class ReadCommandSpecTests(unittest.TestCase):
         with FakeEnvironment() as fake:
             self._install_common(fake)
             self.assertEqual(run_cli(["read", "herdr:no-such/1"], env=fake.env()).returncode, 4)
-            self.assertEqual(run_cli(["read", "tmux:no-such"], env=fake.env()).returncode, 4)
+            self.assertEqual(run_cli(["read", "rex:no-such"], env=fake.env()).returncode, 4)
             self.assertEqual(run_cli(["read", "orca:no-such-bot"], env=fake.env()).returncode, 4)
 
-        # Exit 5: ambiguous target (same name in both Herdr and tmux or duplicate panes)
+        # Exit 5: ambiguous target (duplicate herdr pane names)
         with FakeEnvironment() as fake:
             snap = sample_herdr_snapshot()
             snap["result"]["snapshot"]["workspaces"][1]["label"] = "my-app"
@@ -301,15 +295,22 @@ class ReadCommandSpecTests(unittest.TestCase):
                 pane_read={"w1:p1": (1, "", "read failure\n")},
             )
             self.assertEqual(run_cli(["read", "herdr:my-app/1"], env=fake.env()).returncode, 6)
-
-    def test_read_missing_tmux_server_exits_4_not_3(self) -> None:
-        # Spec: missing tmux server counts as an empty result (so target not found -> 4).
         with FakeEnvironment() as fake:
-            fake.install_tmux_stub(
-                list_rc=1,
-                list_stderr="no server running on /tmp/tmux-1000/default\n",
+            fake.install_rex_stub(
+                sessions=[rex_session("demo", blocks=[rex_block(1, "cat")])],
+                process={rex_block_id(1): rex_process("cat")},
+                captures={rex_block_id(1): (1, "", "capture failure\n")},
             )
-            res = run_cli(["read", "tmux:demo"], env=fake.env())
+            self.assertEqual(run_cli(["read", "rex:demo"], env=fake.env()).returncode, 6)
+
+    def test_read_missing_rex_server_exits_4_not_3(self) -> None:
+        # Spec: a missing rex server counts as an empty result (so target not found -> 4).
+        with FakeEnvironment() as fake:
+            fake.install_rex_stub(
+                ls_rc=4,
+                ls_stderr="Error: no Rex server is running at /run/user/1000/rex/server.sock, and autostart is disabled\n",
+            )
+            res = run_cli(["read", "rex:demo"], env=fake.env())
             self.assertEqual(res.returncode, 4, res.stderr)
 
     def test_read_herdr_limit_truncates_after_stripping_trailing_empty_lines(self) -> None:

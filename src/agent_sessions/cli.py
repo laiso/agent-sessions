@@ -2,7 +2,7 @@ import argparse
 import shutil
 import sys
 
-from . import herdr, observe, orca, orca_sender, read, send, tmux
+from . import herdr, observe, orca, orca_sender, read, rex, send
 from .model import Session, SourceError
 from .render import cell, render_json, render_table
 from .runner import Runner, run
@@ -20,7 +20,7 @@ def collect_sessions(source: str, runner: Runner, *, resolving: bool = False) ->
     sessions = []
     readable = False
     failed = set()
-    for name, collect in (("herdr", herdr.collect), ("tmux", tmux.collect)):
+    for name, collect in (("herdr", herdr.collect), ("rex", rex.collect)):
         if source in ("all", name):
             try:
                 sessions.extend(collect(runner))
@@ -31,7 +31,7 @@ def collect_sessions(source: str, runner: Runner, *, resolving: bool = False) ->
                 reason = cell(str(exc))
                 print(f"agent-sessions: {name}: {reason}", file=sys.stderr)
     if resolving and source == "all" and failed:
-        print("agent-sessions: incomplete inventory; qualify the target with herdr: or tmux:",
+        print("agent-sessions: incomplete inventory; qualify the target with herdr: or rex:",
               file=sys.stderr)
         return sessions, False
     return sessions, readable
@@ -143,9 +143,9 @@ def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
         return 0
     if argv[:1] == ["list"]:
         argv = argv[1:]
-    parser = argparse.ArgumentParser(prog="agent-sessions", description="List Herdr and tmux panes and Orca bots.",
+    parser = argparse.ArgumentParser(prog="agent-sessions", description="List Herdr and Rex panes and Orca bots.",
                                      epilog="See agent-sessions read --help or agent-sessions send --help; manage the sender with orca-terminal status/close.")
-    parser.add_argument("--source", choices=("all", "herdr", "tmux", "orca"), default="all")
+    parser.add_argument("--source", choices=("all", "herdr", "rex", "orca"), default="all")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     parser.add_argument("--agents-only", action="store_true")
     parser.add_argument("--no-header", action="store_true")
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
         except SourceError:
             if args.source == "orca":
                 readable = True
-    observe.update_tmux_status(sessions, runner)
+    observe.update_rex_status(sessions, runner or run)
     if args.agents_only:
         sessions = [s for s in sessions if s.agent or s.source == "orca"]
     if args.format == "json":

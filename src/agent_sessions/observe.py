@@ -2,7 +2,7 @@
 import re
 import time
 
-from . import read
+from . import read, rex
 from .model import SourceError
 
 
@@ -68,21 +68,17 @@ def agent_status(screen, focused, title):
     return "idle"
 
 
-def update_tmux_status(sessions, runner):
-    panes = {}
+def update_rex_status(sessions, runner):
+    """Estimate the state of agents that do not report OSC 7501 status."""
     for session in sessions:
-        if session.source == "tmux" and session.agent and session.status == "running":
-            panes.setdefault((session.pane_id, session.delivery_identity), []).append(session)
-    for views in panes.values():
-        pane = views[0]
-        try:
-            screen = read.clean(read.terminal_text(pane, 50, runner, visible=True))
-        except read.SourceError:
-            continue
-        focused = any(view.focused for view in views)
-        status = agent_status(screen, focused, pane.pane.partition(" ")[2])
-        for view in views:
-            view.status = status
+        if session.source == "rex" and session.agent and session.status == "running":
+            sid = getattr(session, "session_id", "")
+            try:
+                screen = read.clean(rex.capture_text(runner, session.pane_id, 50, sid))
+            except SourceError:
+                continue
+            title = rex.block_title(runner, session.pane_id, sid)
+            session.status = agent_status(screen, session.focused, title)
 
 
 def staged(before, after, message):

@@ -16,8 +16,7 @@ def output(runner: Runner, argv: list[str], empty_errors: str | None = None) -> 
     try:
         result = runner(argv)
     except subprocess.TimeoutExpired as exc:
-        # TimeoutExpired's string includes argv, which can contain the message
-        # and the private tmux delivery identity.
+        # TimeoutExpired's string includes argv, which can contain the message.
         raise SourceError(f"command timed out after {exc.timeout} seconds") from exc
     except (OSError, UnicodeError) as exc:
         raise SourceError(str(exc)) from exc
